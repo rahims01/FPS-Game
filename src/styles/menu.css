@@ -966,9 +966,6 @@
   .news-bar > :nth-child(n + 2) {
     display: none;
   }
-  .play-hero {
-    display: none;
-  }
 }
 
 /* Play tab banner: the stickmen, so the first screen shows the game. */
@@ -1002,6 +999,28 @@
   font-weight: 400;
   letter-spacing: 0;
   text-transform: none;
+}
+@media (max-height: 620px) {
+  /* Short windows (laptops, game-portal frames): a slimmer banner, still showing the stickmen. */
+  .play-hero {
+    height: 104px;
+    margin-bottom: 12px;
+    /* Keep the heads in frame when the slim banner crops the picture. */
+    background-position: center 12%;
+  }
+  .play-hero span {
+    bottom: 10px;
+    padding: 5px 30px 5px 14px;
+    font-size: 17px;
+  }
+  .play-hero small {
+    display: none;
+  }
+}
+@media (max-height: 440px) {
+  .play-hero {
+    display: none;
+  }
 }
 /* Long mode groups fold after four, with a chip to show the rest. */
 .mode-more {

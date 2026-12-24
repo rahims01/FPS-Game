@@ -47,6 +47,16 @@ await call('PUT', 'account/save', { save: { v: 1, profile: { xp: 1234 } } }, A);
 const me = await call('GET', 'account/me', undefined, A);
 check('save round trip', me.body.save?.profile?.xp === 1234, me.body);
 
+// Two computers: a save based on an old copy is refused with the newer one, never overwrites it.
+const pc1 = await call('PUT', 'account/save', { save: { v: 1, profile: { xp: 2000 } }, base: me.body.saveAt }, A);
+check('save on current copy', pc1.status === 200 && pc1.body.saveAt >= me.body.saveAt, pc1.body);
+await new Promise((r) => setTimeout(r, 5));
+const pc2 = await call('PUT', 'account/save', { save: { v: 1, profile: { xp: 50 } }, base: me.body.saveAt - 1 }, A);
+check('stale save -> 409 with cloud copy', pc2.status === 409 && pc2.body.save?.profile?.xp === 2000 && pc2.body.saveAt === pc1.body.saveAt, pc2.body);
+check('stale save did not overwrite', (await call('GET', 'account/me', undefined, A)).body.save?.profile?.xp === 2000);
+const hbA = await call('POST', 'account/heartbeat', { status: { state: 'menu' } }, A);
+check('heartbeat reports saveAt', hbA.body.saveAt === pc1.body.saveAt, hbA.body.saveAt);
+
 // Friends: request, accept, message.
 check('request', (await call('POST', 'friends/request', { name: 'BOB_7' }, A)).status === 200);
 const bf = await call('GET', 'friends', undefined, B);
@@ -65,7 +75,7 @@ check('rooms list', (await call('GET', 'rooms')).body.rooms[0]?.code === 'ABC123
 
 // Profile card and report.
 const card = await call('GET', 'profile?name=alice', undefined, B);
-check('profile card', card.body.name === 'Alice' && card.body.friend === 'friends' && card.body.profile?.xp === 1234, card.body);
+check('profile card', card.body.name === 'Alice' && card.body.friend === 'friends' && card.body.profile?.xp === 2000, card.body);
 check('report', (await call('POST', 'report', { name: 'bob_7', reason: 'Cheating', details: 'aimbot', context: 'tdm' }, A)).status === 200);
 
 // Not admin yet.

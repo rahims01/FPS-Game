@@ -68,6 +68,8 @@ export interface PresenceStatus {
 
 const TOKEN_KEY = 'fps-account-v1';
 const BACKUP_KEY = 'fps-local-backup-v1';
+/** Which cloud copy this computer last matched, and whether it has changes not uploaded yet. */
+const SYNC_KEY = 'fps-sync-v1';
 const HEARTBEAT_MS = 90_000;
 
 let token: string | null = null;
@@ -182,25 +184,159 @@ const applyCloud = (save: CloudSave) => {
   window.dispatchEvent(new Event('fps-save-replaced'));
 };
 
+// Sync state survives reloads, so changes made offline or just before closing
+// the tab are merged in next time instead of being overwritten by the cloud.
+interface SyncState {
+  uid: number;
+  /** save_at of the cloud copy this computer last downloaded or uploaded. */
+  at: number;
+  /** Local changes since then. */
+  dirty: boolean;
+}
+const readSync = (): SyncState => {
+  const uid = state.user?.id ?? 0;
+  try {
+    const s = JSON.parse(localStorage.getItem(SYNC_KEY) ?? 'null') as SyncState | null;
+    if (s && s.uid === uid) return s;
+    // Saved before sync existed (or another account): treat local as changed so it's merged, not lost.
+    return { uid, at: 0, dirty: !!s || uid !== 0 };
+  } catch {
+    return { uid, at: 0, dirty: true };
+  }
+};
+const writeSync = (patch: Partial<SyncState>) => {
+  try {
+    localStorage.setItem(SYNC_KEY, JSON.stringify({ ...readSync(), ...patch, uid: state.user?.id ?? 0 }));
+  } catch {
+    /* ignore */
+  }
+};
+
+const maxMap = (a: Record<string, number> = {}, b: Record<string, number> = {}) => {
+  const out: Record<string, number> = { ...a };
+  for (const [k, v] of Object.entries(b)) out[k] = Math.max(out[k] ?? 0, v ?? 0);
+  return out;
+};
+const union = (a?: string[], b?: string[]) => (a || b ? [...new Set([...(a ?? []), ...(b ?? [])])] : undefined);
+
+/**
+ * Two computers both played since they last synced: keep the best of both.
+ * Counts and unlocks only go up, so they take the higher value; ratings come
+ * from whichever side played more of that mode; choices (showcase) stay local.
+ */
+const mergeProfile = (local: Profile, cloud: Profile): Profile => {
+  const lp = local.prestige ?? 0;
+  const cp = cloud.prestige ?? 0;
+  const xpSide = lp !== cp ? (lp > cp ? local : cloud) : local.xp >= cloud.xp ? local : cloud;
+  const ranked = (local.rankedMatches ?? 0) >= (cloud.rankedMatches ?? 0) ? local : cloud;
+  const duel = (local.duelMatches ?? 0) >= (cloud.duelMatches ?? 0) ? local : cloud;
+  const modes: Record<string, { played: number; won: number }> = { ...(cloud.modes ?? {}) };
+  for (const [k, v] of Object.entries(local.modes ?? {})) {
+    const c = modes[k];
+    modes[k] = c ? { played: Math.max(c.played, v.played), won: Math.max(c.won, v.won) } : v;
+  }
+  return {
+    ...cloud,
+    ...local,
+    xp: xpSide.xp,
+    prestige: xpSide.prestige ?? 0,
+    matches: Math.max(local.matches, cloud.matches),
+    wins: Math.max(local.wins, cloud.wins),
+    kills: Math.max(local.kills, cloud.kills),
+    deaths: Math.max(local.deaths, cloud.deaths),
+    tourneyWins: Math.max(local.tourneyWins ?? 0, cloud.tourneyWins ?? 0),
+    weaponKills: maxMap(local.weaponKills, cloud.weaponKills),
+    stats: maxMap(local.stats as Record<string, number>, cloud.stats as Record<string, number>),
+    medals: maxMap(local.medals, cloud.medals),
+    campaign: maxMap(local.campaign, cloud.campaign),
+    modes,
+    granted: union(local.granted, cloud.granted),
+    eventsPlayed: union(local.eventsPlayed, cloud.eventsPlayed),
+    sr: ranked.sr,
+    rankedMatches: ranked.rankedMatches,
+    rankedWins: ranked.rankedWins,
+    bestSr: Math.max(local.bestSr, cloud.bestSr),
+    duelSr: duel.duelSr,
+    duelMatches: duel.duelMatches,
+    duelWins: duel.duelWins,
+    duelBestSr: Math.max(local.duelBestSr ?? 1000, cloud.duelBestSr ?? 1000)
+  };
+};
+
+/** Merges a newer cloud copy into this computer's (which also changed). */
+const mergeCloud = (cloud: CloudSave): CloudSave => {
+  const local = collect();
+  return {
+    v: 1,
+    profile: cloud.profile ? mergeProfile(local.profile, { ...loadProfile(), ...cloud.profile }) : local.profile,
+    // Settings and loadouts: this computer was the one just used, so its choices win.
+    settings: { ...(cloud.settings ?? {}), ...local.settings },
+    botFriends: Array.isArray(local.botFriends) && local.botFriends.length ? local.botFriends : cloud.botFriends
+  };
+};
+
 /** Something saved locally changed: upload it shortly (batched). */
 export const markDirty = (): void => {
   if (!token || applying) return;
+  writeSync({ dirty: true });
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => void pushNow(), 4000);
 };
 
-export const pushNow = async (): Promise<void> => {
-  pushTimer = null;
-  if (!token) return;
-  const r = await api<{ saveAt: number }>('account/save', { method: 'PUT', body: { save: collect() } });
-  if (r.ok) set({ savedAt: r.data.saveAt });
+let syncing: Promise<void> | null = null;
+/** Serialises uploads and downloads so two can't race each other. */
+const exclusive = (fn: () => Promise<void>): Promise<void> => {
+  const run = (syncing ?? Promise.resolve()).then(fn, fn);
+  syncing = run.finally(() => {
+    if (syncing === run) syncing = null;
+  });
+  return run;
 };
+
+export const pushNow = (): Promise<void> =>
+  exclusive(async () => {
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = null;
+    if (!token) return;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await api<{ saveAt: number; conflict?: boolean; save?: CloudSave | null }>('account/save', { method: 'PUT', body: { save: collect(), base: readSync().at } });
+      if (r.ok) {
+        writeSync({ at: r.data.saveAt, dirty: false });
+        set({ savedAt: r.data.saveAt });
+        return;
+      }
+      if (r.status !== 409) return; // offline or failed: still dirty, retried on the next change or heartbeat
+      // Another computer saved first: fold its progress in, then upload the result.
+      if (r.data.save) applyCloud(mergeCloud(r.data.save));
+      writeSync({ at: r.data.saveAt, dirty: true });
+    }
+  });
+
+/** Downloads the cloud copy if another computer changed it since we last synced. */
+const pullIfNewer = (cloudAt: number): Promise<void> =>
+  exclusive(async () => {
+    const sync = readSync();
+    if (!token || cloudAt <= sync.at) {
+      if (token && sync.dirty && !pushTimer) pushTimer = setTimeout(() => void pushNow(), 0);
+      return;
+    }
+    const r = await api<{ save: CloudSave | null; saveAt: number }>('account/me');
+    if (!r.ok) return;
+    const { save, saveAt } = r.data;
+    if (save?.profile) applyCloud(sync.dirty ? mergeCloud(save) : save);
+    writeSync({ at: saveAt });
+    if (sync.dirty) {
+      if (pushTimer) clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => void pushNow(), 0);
+    }
+  });
 
 // ------------------------------------------------------------- sign-up / sign-in
 
-const afterSignIn = async (t: string, user: AccountUser, cloud: CloudSave | null) => {
+const afterSignIn = async (t: string, user: AccountUser, cloud: CloudSave | null, saveAt = 0) => {
   remember(t, user);
   set({ user, notices: state.notices });
+  writeSync({ at: saveAt, dirty: false });
   if (cloud && cloud.profile) {
     // Keep what was on this computer, in case it was the one that mattered.
     try {
@@ -221,16 +357,21 @@ export const signUp = async (name: string, password: string, email: string): Pro
 };
 
 export const signIn = async (login: string, password: string): Promise<string | null> => {
-  const r = await api<{ token: string; user: AccountUser; save: CloudSave | null }>('account/signin', { body: { login, password } });
+  const r = await api<{ token: string; user: AccountUser; save: CloudSave | null; saveAt: number }>('account/signin', { body: { login, password } });
   if (!r.ok) return r.data.error ?? 'Sign-in failed';
-  await afterSignIn(r.data.token, r.data.user, r.data.save);
+  await afterSignIn(r.data.token, r.data.user, r.data.save, r.data.saveAt ?? 0);
   return null;
 };
 
 export const signOut = async (): Promise<void> => {
-  if (pushTimer) await pushNow();
+  if (pushTimer || readSync().dirty) await pushNow();
   await api('account/signout', { body: {} });
   forget();
+  try {
+    localStorage.removeItem(SYNC_KEY);
+  } catch {
+    /* ignore */
+  }
 };
 
 /** The progress this computer had before the last sign-in replaced it. */
@@ -305,7 +446,7 @@ const handleInbox = async (items: InboxItem[]) => {
 
 export const heartbeat = async (): Promise<void> => {
   if (!token) return;
-  const r = await api<{ user: AccountUser; online: number; unread: number; requests: number; inbox: InboxItem[]; news: NewsItem[]; events: Record<string, EventTime>; maintenance: string | null }>('account/heartbeat', { body: { status: statusOf() } });
+  const r = await api<{ user: AccountUser; online: number; unread: number; requests: number; inbox: InboxItem[]; news: NewsItem[]; events: Record<string, EventTime>; maintenance: string | null; saveAt?: number }>('account/heartbeat', { body: { status: statusOf() } });
   if (!r.ok) return;
   const d = r.data;
   if (token) remember(token, d.user);
@@ -320,6 +461,8 @@ export const heartbeat = async (): Promise<void> => {
       window.dispatchEvent(new Event('fps-save-replaced'));
     }
   }
+  // Another computer saved progress: bring it in (merged if this one changed too).
+  if (typeof d.saveAt === 'number') await pullIfNewer(d.saveAt);
   await handleInbox(d.inbox);
 };
 
@@ -385,12 +528,22 @@ export const startAccount = (): void => {
   setBotFriendsSavedHook(markDirty);
   if (token) startHeartbeat();
   else void refreshNews();
-  // Leaving: send the last changes.
+  // Coming back to the tab (maybe after playing on another computer): check for newer progress.
+  let lastFocusBeat = 0;
+  const refresh = () => {
+    if (!token || document.visibilityState !== 'visible' || Date.now() - lastFocusBeat < 15_000) return;
+    lastFocusBeat = Date.now();
+    void heartbeat();
+  };
+  document.addEventListener('visibilitychange', refresh);
+  window.addEventListener('focus', refresh);
+  // Leaving: send the last changes. If another computer saved first the server refuses,
+  // and the change stays marked unsynced so the next visit merges it.
   window.addEventListener('pagehide', () => {
     if (pushTimer && token) {
       clearTimeout(pushTimer);
       try {
-        void fetch(apiUrl('account/save'), { method: 'PUT', keepalive: true, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ save: collect() }) });
+        void fetch(apiUrl('account/save'), { method: 'PUT', keepalive: true, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ save: collect(), base: readSync().at }) });
       } catch {
         /* ignore */
       }

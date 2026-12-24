@@ -406,6 +406,11 @@ export class Accounts {
       case 'PUT account/save': {
         const text = JSON.stringify(body.save ?? null);
         if (text.length > MAX_SAVE) return fail('Save is too big');
+        // Another computer saved since this one last synced: send that copy back to be merged, never overwrite it.
+        if (typeof body.base === 'number') {
+          const cur = this.one('SELECT save, save_at FROM users WHERE id = ?', me.id)!;
+          if ((cur.save_at as number) > body.base) return json({ conflict: true, save: cur.save ? JSON.parse(cur.save as string) : null, saveAt: cur.save_at }, 409);
+        }
         this.sql.exec('UPDATE users SET save = ?, save_at = ? WHERE id = ?', text, now, me.id);
         return json({ saveAt: now });
       }
@@ -454,7 +459,8 @@ export class Accounts {
         const unread = (this.one('SELECT COUNT(*) AS n FROM messages WHERE dst = ? AND seen = 0', me.id)?.n as number) ?? 0;
         const requests = (this.one("SELECT COUNT(*) AS n FROM friends WHERE b = ? AND state = 'pending'", me.id)?.n as number) ?? 0;
         const inbox = this.q('SELECT id, kind, body, at FROM inbox WHERE uid = ? ORDER BY id LIMIT 20', me.id).map((r) => ({ ...r, body: JSON.parse(r.body as string) }));
-        return json({ user: this.publicUser(me, now), online, unread, requests, inbox, ...this.news(now) });
+        const saveAt = (this.one('SELECT save_at FROM users WHERE id = ?', me.id)?.save_at as number) ?? 0;
+        return json({ user: this.publicUser(me, now), online, unread, requests, inbox, saveAt, ...this.news(now) });
       }
       case 'POST inbox/ack': {
         const ids = (Array.isArray(body.ids) ? body.ids : []).filter((n): n is number => Number.isInteger(n)).slice(0, 50);
